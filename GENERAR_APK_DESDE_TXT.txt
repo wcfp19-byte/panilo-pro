@@ -1,0 +1,56 @@
+name: Generar APK PANILO PRO
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'PANILO_PRO_CODIGO*.txt'
+      - '.github/workflows/build-apk.yml'
+permissions:
+  contents: read
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Preparar proyecto
+        shell: bash
+        run: |
+          shopt -s nullglob
+          archivos=(PANILO_PRO_CODIGO*.txt)
+          if [[ ${#archivos[@]} -eq 0 ]]; then
+            echo "Sube PANILO_PRO_CODIGO.txt al repositorio."
+            exit 1
+          fi
+          base64 -d "${archivos[0]}" > "$RUNNER_TEMP/panilo.zip"
+          echo "6dfd2808ba2d44567abb629f73f4f9ca904637f00246fc84faaeb6d1e1d58603  $RUNNER_TEMP/panilo.zip" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/panilo-source"
+          unzip -q "$RUNNER_TEMP/panilo.zip" -d "$RUNNER_TEMP/panilo-source"
+          echo "PANILO_SOURCE=$RUNNER_TEMP/panilo-source" >> "$GITHUB_ENV"
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v4
+      - name: Instalar SDK 35
+        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '8.9'
+      - name: Compilar APK instalable de prueba
+        shell: bash
+        run: |
+          gradle -p "$PANILO_SOURCE" --no-daemon :app:assembleDebug
+          mkdir -p "$GITHUB_WORKSPACE/salida"
+          cp "$PANILO_SOURCE/app/build/outputs/apk/debug/app-debug.apk" "$GITHUB_WORKSPACE/salida/PANILO_PRO_1.1.apk"
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$GITHUB_WORKSPACE/salida/PANILO_PRO_1.1.apk"
+          cd "$GITHUB_WORKSPACE/salida"
+          sha256sum PANILO_PRO_1.1.apk > SHA256.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PANILO-PRO-APK
+          path: salida/
+          if-no-files-found: error
+          retention-days: 7
