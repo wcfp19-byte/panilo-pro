@@ -1,0 +1,190 @@
+# PANILO: compilar el proyecto ZIP directamente en GitHub.
+# 1. Sube PANILO_PRO_1.2.4_ACTUALIZADO.zip a la raiz del repositorio.
+# 2. Crea .github/workflows/build-apk-zip.yml y pega TODO este contenido.
+# 3. Guarda el archivo en la rama predeterminada del repositorio.
+# 4. Actions > Generar APK PANILO desde ZIP > Run workflow.
+# 5. Escribe el nombre exacto del ZIP y ejecuta el flujo.
+# 6. Al terminar, descarga Artifacts > PANILO-PRO-APK.
+# Genera un APK de prueba; una actualizacion instalada requiere firma compatible.
+# Verificacion local: extraccion del ZIP y sintaxis. Compilacion pendiente en GitHub.
+name: Generar APK PANILO desde ZIP
+
+on:
+  workflow_dispatch:
+    inputs:
+      archivo_zip:
+        description: "Nombre exacto del ZIP subido a la raíz del repositorio"
+        required: true
+        default: "PANILO_PRO_1.2.4_ACTUALIZADO.zip"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Descargar archivos del repositorio
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Abrir el ZIP seleccionado
+        id: fuente
+        shell: bash
+        env:
+          PANILO_ZIP_NAME: ${{ inputs.archivo_zip }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, os, re, stat, tempfile, zipfile
+          from pathlib import Path, PurePosixPath
+
+          def fail(message):
+              raise SystemExit(message)
+
+          name = os.environ["PANILO_ZIP_NAME"].strip()
+          if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,180}\.zip", name):
+              fail("Escribe solo el nombre del ZIP, sin carpetas ni espacios.")
+          archive = Path(os.environ["GITHUB_WORKSPACE"]) / name
+          if archive.is_symlink() or not archive.is_file():
+              fail("No se encontró " + name + ". Súbelo a la raíz del repositorio y vuelve a ejecutar.")
+          if archive.stat().st_size > 32 * 1024 * 1024:
+              fail("El ZIP supera 32 MB.")
+
+          destination = Path(tempfile.mkdtemp(prefix="panilo-zip-", dir=os.environ["RUNNER_TEMP"]))
+          total_limit = 200 * 1024 * 1024
+          with zipfile.ZipFile(archive) as zipped:
+              entries = zipped.infolist()
+              if not entries or len(entries) > 5000:
+                  fail("El ZIP está vacío o contiene demasiados archivos.")
+              if sum(entry.file_size for entry in entries) > total_limit:
+                  fail("El contenido descomprimido supera 200 MB.")
+              seen = set()
+              for entry in entries:
+                  raw = entry.filename
+                  path = PurePosixPath(raw)
+                  if not raw or "\\" in raw or any(ord(c) < 32 or ord(c) == 127 for c in entry.orig_filename) or path.is_absolute() or ".." in path.parts or ":" in raw:
+                      fail("El ZIP contiene una ruta no válida.")
+                  if not path.parts or str(path) in seen:
+                      fail("El ZIP contiene rutas duplicadas o vacías.")
+                  seen.add(str(path))
+                  kind = stat.S_IFMT(entry.external_attr >> 16)
+                  if kind not in (0, stat.S_IFREG, stat.S_IFDIR) or entry.flag_bits & 1:
+                      fail("El ZIP contiene un enlace, un archivo especial o un archivo cifrado.")
+              actual_total = 0
+              for entry in entries:
+                  target = destination.joinpath(*PurePosixPath(entry.filename).parts)
+                  if not target.resolve().is_relative_to(destination.resolve()):
+                      fail("El archivo intenta salir de su carpeta de extracción.")
+                  if entry.is_dir():
+                      target.mkdir(parents=True, exist_ok=True)
+                      continue
+                  target.parent.mkdir(parents=True, exist_ok=True)
+                  with zipped.open(entry) as incoming, target.open("xb") as outgoing:
+                      while chunk := incoming.read(1024 * 1024):
+                          actual_total += len(chunk)
+                          if actual_total > total_limit:
+                              fail("El contenido descomprimido supera 200 MB.")
+                          outgoing.write(chunk)
+
+          required = [
+              "build.gradle", "gradle.properties", "app/build.gradle",
+              "app/src/main/AndroidManifest.xml", "app/src/main/assets/index.html",
+              "app/src/main/assets/panilo.js",
+              "tests/SessionLockTest.java", "tests/ReminderPolicyTest.java",
+          ]
+          candidates = [
+              item.parent for item in destination.rglob("settings.gradle")
+              if all((item.parent / relative).is_file() for relative in required)
+          ]
+          if len(candidates) != 1:
+              fail("No se encontró un único proyecto PANILO completo. Usa el ZIP del proyecto, no el ZIP de ejemplos.")
+          project = candidates[0]
+          config = (project / "app/build.gradle").read_text(encoding="utf-8")
+          version = re.search(r"\bversionName\s+['\"]([0-9][A-Za-z0-9._-]{0,49})['\"]", config)
+          code = re.search(r"\bversionCode\s+([1-9][0-9]*)\b", config)
+          package = re.search(r"\bapplicationId\s+['\"]([^'\"]+)['\"]", config)
+          if not version or not code or not package or package.group(1) != "com.panilo.pro.mobile":
+              fail("El ZIP no contiene la versión o el identificador esperado de PANILO.")
+          apk_name = "PANILO_PRO_" + version.group(1) + ".apk"
+          source_info = destination / "panilo-origen.txt"
+          source_info.write_text(
+              "ZIP: " + name + "\n"
+              "SHA256 ZIP: " + hashlib.sha256(archive.read_bytes()).hexdigest() + "\n"
+              "Versión: " + version.group(1) + "\n"
+              "versionCode: " + code.group(1) + "\n"
+              "Tipo: APK de prueba (debug).\n"
+              "Actualizar una instalación existente requiere una firma compatible.\n",
+              encoding="utf-8",
+          )
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write("project_dir=" + str(project) + "\n")
+              output.write("apk_name=" + apk_name + "\n")
+              output.write("source_info=" + str(source_info) + "\n")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write("## Proyecto seleccionado\n\n")
+              summary.write("- ZIP: " + name + "\n")
+              summary.write("- Versión: " + version.group(1) + "\n")
+              summary.write("- versionCode: " + code.group(1) + "\n")
+              summary.write("- Se compila exclusivamente el contenido del ZIP seleccionado.\n")
+          print("Preparado " + apk_name + " desde " + name)
+          PY
+
+      - name: Preparar Java 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Comprobar bloqueo y notificaciones
+        working-directory: ${{ steps.fuente.outputs.project_dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/panilo-java-tests"
+          javac --release 17 -d "$RUNNER_TEMP/panilo-java-tests" \
+            app/src/main/java/com/panilo/pro/mobile/SessionLock.java \
+            app/src/main/java/com/panilo/pro/mobile/ReminderPolicy.java \
+            tests/SessionLockTest.java tests/ReminderPolicyTest.java
+          java -cp "$RUNNER_TEMP/panilo-java-tests" com.panilo.pro.mobile.SessionLockTest
+          java -cp "$RUNNER_TEMP/panilo-java-tests" com.panilo.pro.mobile.ReminderPolicyTest
+
+      - name: Preparar Android
+        uses: android-actions/setup-android@v4
+
+      - name: Instalar SDK 35
+        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
+
+      - name: Preparar Gradle 8.9
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: "8.9"
+
+      - name: Generar APK desde el proyecto extraído
+        working-directory: ${{ steps.fuente.outputs.project_dir }}
+        shell: bash
+        env:
+          PANILO_APK_NAME: ${{ steps.fuente.outputs.apk_name }}
+          PANILO_SOURCE_INFO: ${{ steps.fuente.outputs.source_info }}
+        run: |
+          set -euo pipefail
+          gradle --no-daemon :app:assembleDebug
+          PANILO_ARTIFACTS="$RUNNER_TEMP/panilo-apk-output"
+          mkdir -p "$PANILO_ARTIFACTS"
+          cp app/build/outputs/apk/debug/app-debug.apk "$PANILO_ARTIFACTS/$PANILO_APK_NAME"
+          cp "$PANILO_SOURCE_INFO" "$PANILO_ARTIFACTS/ORIGEN.txt"
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs "$PANILO_ARTIFACTS/$PANILO_APK_NAME"
+          cd "$PANILO_ARTIFACTS"
+          sha256sum "$PANILO_APK_NAME" > SHA256.txt
+
+      - name: Preparar descarga del APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: PANILO-PRO-APK
+          path: ${{ runner.temp }}/panilo-apk-output/
+          if-no-files-found: error
+          retention-days: 7
+          
