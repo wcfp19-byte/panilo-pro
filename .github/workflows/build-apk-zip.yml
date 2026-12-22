@@ -1,12 +1,3 @@
-# PANILO: compilar el proyecto ZIP directamente en GitHub.
-# 1. Sube PANILO_PRO_1.2.4_ACTUALIZADO.zip a la raiz del repositorio.
-# 2. Crea .github/workflows/build-apk-zip.yml y pega TODO este contenido.
-# 3. Guarda el archivo en la rama predeterminada del repositorio.
-# 4. Actions > Generar APK PANILO desde ZIP > Run workflow.
-# 5. Escribe el nombre exacto del ZIP y ejecuta el flujo.
-# 6. Al terminar, descarga Artifacts > PANILO-PRO-APK.
-# Genera un APK de prueba; una actualizacion instalada requiere firma compatible.
-# Verificacion local: extraccion del ZIP y sintaxis. Compilacion pendiente en GitHub.
 name: Generar APK PANILO desde ZIP
 
 on:
@@ -15,14 +6,56 @@ on:
       archivo_zip:
         description: "Nombre exacto del ZIP subido a la raíz del repositorio"
         required: true
-        default: "PANILO_PRO_1.2.4_ACTUALIZADO.zip"
+        default: "PANILO_PRO_1.5.9_PARA_GITHUB.zip"
         type: string
 
+      crear_firma:
+        description: "Solo una vez en repositorio privado. Crear clave nueva sin compilar"
+        type: boolean
+        default: false
 permissions:
   contents: read
 
 jobs:
+  clave:
+    if: inputs.crear_firma
+    runs-on: ubuntu-latest
+    steps:
+      - name: Crear certificado solo si no hay firma configurada
+        shell: bash
+        env:
+          PRIVATE: ${{ github.event.repository.private }}
+          EXISTS: ${{ secrets.PANILO_KEYSTORE_BASE64 != '' || secrets.PANILO_SHA256 != '' }}
+          PASS: ${{ secrets.PANILO_PASSWORD }}
+        run: |
+          set -euo pipefail
+          [[ "$PRIVATE" == true && "$EXISTS" == false ]] || { echo 'Requiere repositorio privado sin firma configurada.'; exit 1; }
+          [[ -n "$PASS" ]] || { echo 'Configura PANILO_PASSWORD primero.'; exit 1; }
+          umask 077
+          export LC_ALL=C
+          if [[ -z "${PASS:-}" ]]; then
+            read -rsp 'Contraseña nueva de al menos 24 caracteres: ' PASS
+            echo
+            read -rsp 'Repetir contraseña: ' repeat
+            echo
+            [[ "$repeat" == "$PASS" ]] || exit 1
+          fi
+          [[ "$PASS" =~ ^[!-~]{24,100}$ ]] || { echo "Usa 24 a 100 caracteres ASCII sin espacios."; exit 1; }
+          export PASS
+          mkdir firma-privada
+          cd firma-privada
+          trap 'rm -f panilo.p12' EXIT
+          keytool -genkeypair -alias panilo -keyalg RSA -keysize 3072 -validity 15000 -storetype PKCS12 -keystore panilo.p12 -storepass:env PASS -dname "CN=PANILO PRO" -noprompt
+          keytool -exportcert -alias panilo -keystore panilo.p12 -storepass:env PASS | openssl dgst -sha256 -r | cut -d' ' -f1 > PANILO_SHA256.txt
+          openssl base64 -A -in panilo.p12 -out PANILO_KEYSTORE_BASE64.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FIRMA-PRIVADA-GUARDAR
+          path: firma-privada/*.txt
+          if-no-files-found: error
+          retention-days: 1
   apk:
+    if: ${{ !inputs.crear_firma }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -116,7 +149,7 @@ jobs:
               "SHA256 ZIP: " + hashlib.sha256(archive.read_bytes()).hexdigest() + "\n"
               "Versión: " + version.group(1) + "\n"
               "versionCode: " + code.group(1) + "\n"
-              "Tipo: APK de prueba (debug).\n"
+              "Tipo: APK release.\n"
               "Actualizar una instalación existente requiere una firma compatible.\n",
               encoding="utf-8",
           )
@@ -152,6 +185,39 @@ jobs:
           java -cp "$RUNNER_TEMP/panilo-java-tests" com.panilo.pro.mobile.SessionLockTest
           java -cp "$RUNNER_TEMP/panilo-java-tests" com.panilo.pro.mobile.ReminderPolicyTest
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Probar funciones y solicitudes del proyecto ZIP
+        working-directory: ${{ steps.fuente.outputs.project_dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          node tests/test-release-150.cjs
+          node tests/test-keyboard-152.cjs
+          node tests/test-metal-154.cjs
+          node tests/test-trials-155.cjs
+          node tests/test-tools-157.cjs
+          node tests/test-voice-159.cjs
+          node tests/test-mail-159.cjs
+          node tests/test-map-159.cjs
+          node tests/test-channels-148.cjs
+          node tests/test-quick-147.cjs
+          node tests/test-storefront.cjs
+          node tests/test-profile-map.cjs
+          node tests/test-sale-service.cjs
+          node tests/test-platform-138.cjs
+          node tests/test-methods-140.cjs
+          node tests/test-subscriptions-141.cjs
+          node tests/test-filters-142.cjs
+          node tests/test-panilo-143.cjs
+          node tests/test-panilo-144.cjs
+          node tests/test-renew-130.cjs
+          node tests/test-web-order-assignment.cjs
+          node tests/test-web-catalog.cjs
+          node tests/test-notifications.cjs
+          node web-catalog/sitio-solicitudes-1.2.5/tests/test-request-only.mjs
+
       - name: Preparar Android
         uses: android-actions/setup-android@v4
 
@@ -163,28 +229,74 @@ jobs:
         with:
           gradle-version: "8.9"
 
-      - name: Generar APK desde el proyecto extraído
+      - name: Compilar sin acceso a la firma
         working-directory: ${{ steps.fuente.outputs.project_dir }}
         shell: bash
         env:
-          PANILO_APK_NAME: ${{ steps.fuente.outputs.apk_name }}
-          PANILO_SOURCE_INFO: ${{ steps.fuente.outputs.source_info }}
+          APK_NAME: ${{ steps.fuente.outputs.apk_name }}
+          INFO: ${{ steps.fuente.outputs.source_info }}
         run: |
           set -euo pipefail
-          gradle --no-daemon :app:assembleDebug
-          PANILO_ARTIFACTS="$RUNNER_TEMP/panilo-apk-output"
-          mkdir -p "$PANILO_ARTIFACTS"
-          cp app/build/outputs/apk/debug/app-debug.apk "$PANILO_ARTIFACTS/$PANILO_APK_NAME"
-          cp "$PANILO_SOURCE_INFO" "$PANILO_ARTIFACTS/ORIGEN.txt"
-          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs "$PANILO_ARTIFACTS/$PANILO_APK_NAME"
-          cd "$PANILO_ARTIFACTS"
-          sha256sum "$PANILO_APK_NAME" > SHA256.txt
-
-      - name: Preparar descarga del APK
-        uses: actions/upload-artifact@v4
+          gradle --no-daemon :app:assembleRelease
+          mkdir "$RUNNER_TEMP/unsigned"
+          cp "$INFO" "$RUNNER_TEMP/unsigned/ORIGEN.txt"
+          cp app/build/outputs/apk/release/app-release-unsigned.apk "$RUNNER_TEMP/unsigned/$APK_NAME"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: intermedio-sin-firma
+          path: ${{ runner.temp }}/unsigned/
+          retention-days: 1
+          if-no-files-found: error
+  firmar:
+    needs: apk
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: intermedio-sin-firma
+          path: entrada
+      - name: Preparar herramientas
+        run: |
+          if [[ ! -x "$ANDROID_HOME/build-tools/35.0.0/apksigner" ]]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'build-tools;35.0.0'
+          fi
+      - name: Firmar y verificar el certificado
+        shell: bash
+        env:
+          STORE: ${{ secrets.PANILO_KEYSTORE_BASE64 }}
+          PASS: ${{ secrets.PANILO_PASSWORD }}
+          PIN: ${{ secrets.PANILO_SHA256 }}
+          KEY_ALIAS: ${{ secrets.PANILO_ALIAS || 'panilo' }}
+          KEY_PASS: ${{ secrets.PANILO_KEY_PASSWORD || secrets.PANILO_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ -n "$STORE" && -n "$PASS" && "$PIN" =~ ^[a-fA-F0-9]{64}$ ]] || { echo 'Faltan secretos de firma o huella incorrecta.'; exit 1; }
+          files=(entrada/*.apk)
+          name=${files[0]##*/}
+          [[ ${#files[@]} == 1 && "$name" =~ ^PANILO_PRO_[0-9A-Za-z._-]+[.]apk$ ]]
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          "$tools/aapt" dump badging "${files[0]}" > badging.txt
+          grep -q "^package: name='com[.]panilo[.]pro[.]mobile'" badging.txt
+          "$tools/zipalign" -f -P 16 4 "${files[0]}" aligned.apk
+          key=$(mktemp)
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "$STORE" | base64 --decode > "$key"
+          unset STORE
+          fingerprint=$(keytool -exportcert -alias "$KEY_ALIAS" -keystore "$key" -storepass:env PASS | sha256sum | cut -d' ' -f1)
+          [[ "$fingerprint" == "${PIN,,}" ]] || { echo 'Certificado inesperado. Firma detenida.'; exit 1; }
+          mkdir salida
+          "$tools/apksigner" sign --ks "$key" --ks-key-alias "$KEY_ALIAS" --ks-pass env:PASS --key-pass env:KEY_PASS --v4-signing-enabled false --out "salida/$name" aligned.apk
+          unset PASS KEY_PASS
+          cp entrada/ORIGEN.txt salida/
+          cd salida
+          "$tools/apksigner" verify --verbose --print-certs "$name" > CERTIFICADO.txt
+          actual=$(awk '/^Signer #[0-9]+ certificate SHA-256 digest:/ {print $NF}' CERTIFICADO.txt)
+          [[ "$actual" == "${PIN,,}" ]]
+          sha256sum "$name" > SHA256.txt
+      - uses: actions/upload-artifact@v4
         with:
           name: PANILO-PRO-APK
-          path: ${{ runner.temp }}/panilo-apk-output/
+          path: salida/
           if-no-files-found: error
           retention-days: 7
-          
